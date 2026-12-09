@@ -27,6 +27,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -417,6 +418,9 @@ class PeerConnection internal constructor(
                     try {
                         for ((buffer, read) in filledChunks) {
                             writeChunk(buffer, read)
+                            // 寫入途中被取消的話這一塊還是會完整送出(阻塞寫入不理會取消,訊框才不會只送一半),
+                            // 但傳輸已經結束,不要再回報進度。
+                            ensureActive()
                             transfer.transferredBytes += read
                             reportProgress(transfer)
                             freeBuffers.trySend(buffer)
