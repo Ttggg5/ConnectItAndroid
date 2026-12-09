@@ -406,12 +406,30 @@ class ConnectItService : LifecycleService() {
         }
         _connectFailure.value = null
         _connectingPairingCode.value = null
-        _connectingTo.value = device
+        _connectingTo.value = null
         connectJob = lifecycleScope.launch {
+            // 「等待對方接受」對話框延後顯示:對方信任這台裝置時會自動接受,通常幾百毫秒內就連上了,
+            // 一開始就顯示的話配對碼對話框會閃一下又自己關掉。等 WAITING_DIALOG_REVEAL_DELAY_MS 還沒有結果
+            // 才顯示;已經拿到配對碼的話,從拿到的那一刻再多等這麼久(自動接受就是在這之後立刻回覆)。
+            val startedAt = SystemClock.elapsedRealtime()
+            val pairingCodeAt = java.util.concurrent.atomic.AtomicLong(0L)
+            val revealJob = launch {
+                while (true) {
+                    val codeAt = pairingCodeAt.get()
+                    val showAt = maxOf(startedAt + WAITING_DIALOG_REVEAL_DELAY_MS, if (codeAt == 0L) 0L else codeAt + WAITING_DIALOG_REVEAL_DELAY_MS)
+                    val remaining = showAt - SystemClock.elapsedRealtime()
+                    if (remaining <= 0) break
+                    delay(remaining)
+                }
+                _connectingTo.value = device
+            }
             try {
                 val outcome = connectionEngine.requestConnection(
                     device.host, device.port, myDeviceName, device.displayName,
-                    onPairingCode = { _connectingPairingCode.value = it },
+                    onPairingCode = {
+                        pairingCodeAt.set(SystemClock.elapsedRealtime())
+                        _connectingPairingCode.value = it
+                    },
                 )
                 if (outcome == ConnectionRequestOutcome.ACCEPTED) {
                     onAccepted?.invoke()
@@ -430,6 +448,8 @@ class ConnectItService : LifecycleService() {
                 pushEvent("已取消連線請求。")
                 throw e
             } finally {
+                // 子 coroutine 不取消的話,外層 job 會一直等它跑完(而且之後還會把對話框叫出來)。
+                revealJob.cancel()
                 _connectingTo.value = null
                 _connectingPairingCode.value = null
             }
@@ -1353,6 +1373,8 @@ class ConnectItService : LifecycleService() {
         private const val ACTION_STOP_SCREEN_SHARE = "com.connectit.android.service.ACTION_STOP_SCREEN_SHARE"
         private const val ACTION_REVOKE_UNATTENDED = "com.connectit.android.service.ACTION_REVOKE_UNATTENDED"
 
+        /** 「等待對方接受」對話框延後多久才顯示(見 [connectTo])。 */
+        private const val WAITING_DIALOG_REVEAL_DELAY_MS = 1_000L
         private const val CHANNEL_ID = "connectit_service"
         private const val NOTIFICATION_ID = 1
         // v2:原本只用來發傳輸提議通知、用 IMPORTANCE_DEFAULT 建立過,現在改成 IMPORTANCE_HIGH
