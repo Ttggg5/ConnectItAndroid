@@ -84,7 +84,6 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.connectit.android.R
 import com.connectit.android.model.DiscoveredDevice
@@ -102,6 +101,9 @@ import com.connectit.android.ui.components.formatBytes
 import com.connectit.android.ui.components.formatDuration
 import com.connectit.android.ui.components.fractionOf
 import com.connectit.android.ui.theme.BrandColors
+import com.connectit.android.video.LowLatencyWifiLock
+import com.connectit.android.video.RemotePlaybackSync
+import com.connectit.android.video.buildLanVideoPlayer
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -144,7 +146,9 @@ fun VideoPlayerScreen(
     val scope = rememberCoroutineScope()
     val prefs = remember { PlaybackPreferences(context.applicationContext) }
 
-    val exoPlayer = remember { ExoPlayer.Builder(context).build() }
+    val exoPlayer = remember { buildLanVideoPlayer(context) }
+    val remoteSync = remember(exoPlayer) { RemotePlaybackSync(exoPlayer) }
+    val wifiLock = remember { LowLatencyWifiLock(context) }
 
     var currentIndex by remember { mutableStateOf(startIndex) }
     var isPlaying by remember { mutableStateOf(false) }
@@ -167,7 +171,6 @@ fun VideoPlayerScreen(
     // observeControlState 的訂閱)。remoteControlHint 只是掛載時的初始值,實際狀態一律以
     // 主機推送的結果為準,主機隨時可能開關這個模式。
     var remoteEnabled by remember { mutableStateOf(remoteControlHint) }
-    var lastRemoteResyncAt by remember { mutableStateOf(0L) }
 
     // 控制列疊在影片上,只有「滑鼠移到影片上/點擊影片/影片暫停」才顯示,對應網頁版
     // BuildWatchPageScript 的 showControls() 邏輯:播放中沒有互動就在一段時間後淡出。
@@ -357,39 +360,25 @@ fun VideoPlayerScreen(
     LaunchedEffect(server) {
         observeControlState(server.host, server.port).collect { state ->
             remoteEnabled = state.enabled
-            if (!state.enabled) return@collect
+            if (!state.enabled) {
+                remoteSync.reset()
+                return@collect
+            }
 
             val targetIndex = state.videoRelativePath
                 ?.let { path -> entries.indexOfFirst { it.relativePath == path } }
                 ?.takeIf { it >= 0 }
-            if (targetIndex != null && targetIndex != currentIndex) {
-                playIndex(targetIndex)
-            }
+            val videoChanged = targetIndex != null && targetIndex != currentIndex
+            if (videoChanged && targetIndex != null) playIndex(targetIndex)
 
-            if (state.isPlaying && !exoPlayer.isPlaying) {
-                exoPlayer.play()
-            } else if (!state.isPlaying && exoPlayer.isPlaying) {
-                exoPlayer.pause()
-            }
-
-            val cooldownActive = System.currentTimeMillis() - lastRemoteResyncAt < 1_000L
-            if (!cooldownActive && kotlin.math.abs(exoPlayer.currentPosition - state.positionMs) > 1_500L) {
-                val duration = exoPlayer.duration
-                val target = if (duration > 0) state.positionMs.coerceIn(0L, duration) else state.positionMs.coerceAtLeast(0L)
-                exoPlayer.seekTo(target)
-                lastRemoteResyncAt = System.currentTimeMillis()
-            }
-
-            // 遠端控制中,音量/靜音/播放速度也一併跟主機同步(控制列被鎖住了,觀眾本來
-            // 就不能自己調),跟網頁版 applyRemoteState 的做法一致。
-            if (exoPlayer.playbackParameters.speed != state.playbackRate.toFloat()) {
-                exoPlayer.setPlaybackSpeed(state.playbackRate.toFloat())
-            }
-            val targetVolume = if (state.muted) 0f else state.volume.toFloat()
-            if (kotlin.math.abs(exoPlayer.volume - targetVolume) > 0.001f) {
-                exoPlayer.volume = targetVolume
-            }
+            remoteSync.apply(state, videoChanged)
         }
+    }
+
+    // 遠端控制中讓 Wi-Fi 不要進省電模式,主機推送的指令才能馬上收到(見 LowLatencyWifiLock)。
+    DisposableEffect(remoteEnabled) {
+        wifiLock.setActive(remoteEnabled)
+        onDispose { wifiLock.setActive(false) }
     }
 
     // 進入/離開遠端控制模式時自動切換全螢幕(對應網頁版在同一時機呼叫 requestFullscreen)——

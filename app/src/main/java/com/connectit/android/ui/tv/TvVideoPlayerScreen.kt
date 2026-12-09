@@ -72,7 +72,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.Card
 import androidx.tv.material3.ExperimentalTvMaterial3Api
@@ -96,6 +95,9 @@ import com.connectit.android.ui.components.formatBytes
 import com.connectit.android.ui.screens.VideoSortOption
 import com.connectit.android.ui.screens.sortedByOption
 import com.connectit.android.ui.theme.BrandColors
+import com.connectit.android.video.LowLatencyWifiLock
+import com.connectit.android.video.RemotePlaybackSync
+import com.connectit.android.video.buildLanVideoPlayer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
@@ -134,7 +136,9 @@ fun TvVideoPlayerScreen(
     val recentlyWatched = remember { RecentlyWatchedStore.get(context) }
     var pendingStartPositionMs by remember { mutableStateOf(startPositionMs) }
     val prefs = remember { PlaybackPreferences(context.applicationContext) }
-    val exoPlayer = remember { ExoPlayer.Builder(context).build() }
+    val exoPlayer = remember { buildLanVideoPlayer(context) }
+    val remoteSync = remember(exoPlayer) { RemotePlaybackSync(exoPlayer) }
+    val wifiLock = remember { LowLatencyWifiLock(context) }
     val rootFocusRequester = remember { FocusRequester() }
     val playPauseFocusRequester = remember { FocusRequester() }
 
@@ -153,7 +157,6 @@ fun TvVideoPlayerScreen(
     // 遠端控制模式:主機正在控制播放時鎖住手動控制列,改成跟隨主機推送的狀態播放——跟手機版
     // VideoPlayerScreen 是同一套邏輯(見下方對 observeControlState 的訂閱)。
     var remoteEnabled by remember { mutableStateOf(remoteControlHint) }
-    var lastRemoteResyncAt by remember { mutableStateOf(0L) }
 
     var controlsVisible by remember { mutableStateOf(true) }
     var controlsInteractionTick by remember { mutableStateOf(0) }
@@ -317,31 +320,26 @@ fun TvVideoPlayerScreen(
     LaunchedEffect(server) {
         observeControlState(server.host, server.port).collect { state ->
             remoteEnabled = state.enabled
-            if (!state.enabled) return@collect
+            if (!state.enabled) {
+                remoteSync.reset()
+                return@collect
+            }
             playlistVisible = false
 
             val targetIndex = state.videoRelativePath
                 ?.let { path -> entries.indexOfFirst { it.relativePath == path } }
                 ?.takeIf { it >= 0 }
-            if (targetIndex != null && targetIndex != currentIndex) playIndex(targetIndex)
+            val videoChanged = targetIndex != null && targetIndex != currentIndex
+            if (videoChanged && targetIndex != null) playIndex(targetIndex)
 
-            if (state.isPlaying && !exoPlayer.isPlaying) exoPlayer.play()
-            else if (!state.isPlaying && exoPlayer.isPlaying) exoPlayer.pause()
-
-            val cooldownActive = System.currentTimeMillis() - lastRemoteResyncAt < 1_000L
-            if (!cooldownActive && kotlin.math.abs(exoPlayer.currentPosition - state.positionMs) > 1_500L) {
-                val duration = exoPlayer.duration
-                val target = if (duration > 0) state.positionMs.coerceIn(0L, duration) else state.positionMs.coerceAtLeast(0L)
-                exoPlayer.seekTo(target)
-                lastRemoteResyncAt = System.currentTimeMillis()
-            }
-
-            if (exoPlayer.playbackParameters.speed != state.playbackRate.toFloat()) {
-                exoPlayer.setPlaybackSpeed(state.playbackRate.toFloat())
-            }
-            val targetVolume = if (state.muted) 0f else state.volume.toFloat()
-            if (kotlin.math.abs(exoPlayer.volume - targetVolume) > 0.001f) exoPlayer.volume = targetVolume
+            remoteSync.apply(state, videoChanged)
         }
+    }
+
+    // 遠端控制中讓 Wi-Fi 不要進省電模式,主機推送的指令才能馬上收到(見 LowLatencyWifiLock)。
+    DisposableEffect(remoteEnabled) {
+        wifiLock.setActive(remoteEnabled)
+        onDispose { wifiLock.setActive(false) }
     }
 
     DisposableEffect(Unit) {
